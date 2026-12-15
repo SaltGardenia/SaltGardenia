@@ -4,11 +4,9 @@
   </a>
 </div>
 
-<div align="center">
-
-Hello! I am an undergraduate student at the School of Artificial Intelligence, Hefei University of Technology. My current research focuses on 3DGS and Agents.
-
-</div>
+<p align="left">
+  <strong><font size="5">Hello! I am an undergraduate student at the School of Artificial Intelligence, Hefei University of Technology. My current research focuses on 3DGS and Agents.</font></strong>
+</p>
 
 <div align="center">
   <img src="https://skillicons.dev/icons?i=python,c,cpp,r,latex,pytorch,tensorflow,opencv,scikitlearn,anaconda,typescript,react,nextjs,vite,tailwindcss,threejs,nodejs,kotlin,androidstudio,supabase,postgresql,redis,docker,kubernetes,linux,bash,git,githubactions,blender,obsidian&perline=15&theme=light" alt="skills" />
