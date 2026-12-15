@@ -59,6 +59,9 @@
     grass: { blades: 170000, len: 0.060, wid: 0.0017, ang: 0.10, spread: 0.55, curve: 0.22, bend: 0.020,
       alpha: 0.80, soft: 0.6, tooth: 0.25, crayons: 0,
       d: [0.30, 0.52, 0.38], m: [0.60, 0.80, 0.58], l: [0.93, 0.95, 0.70] },
+    crayon: { blades: 30000, len: 0.115, wid: 0.0080, ang: 0.85, spread: 0.40, curve: 0.10, bend: 0.010,
+      alpha: 0.92, soft: 0.25, tooth: 1.0, crayons: 4,
+      d: [0.07, 0.40, 0.22], m: [0.36, 0.70, 0.28], l: [0.97, 0.90, 0.42] },
     meadow: { blades: 170000, len: 0.060, wid: 0.0017, ang: 0.10, spread: 0.55, curve: 0.22, bend: 0.020,
       alpha: 0.85, soft: 0.6, tooth: 0.15, crayons: 0,
       d: [0.03, 0.15, 0.06], m: [0.20, 0.46, 0.16], l: [0.80, 0.85, 0.52] },
@@ -66,7 +69,10 @@
   const S0 = STYLES[STYLE_NAME] || STYLES.grass;
   // blades are sized in units of the plate's short side; keep that true for
   // any camera shape so a wide banner doesn't shrink the grass to fuzz
-  const geoScale = Math.max(1, (ART_W / ART_H) / CAM_ASPECT) ** 0.7;
+  // Crayon is deliberately coarse (30k fat strokes) and already reads at any
+  // size, so it takes much less of the banner's blade-size boost.
+  const geoPow = STYLE_NAME === 'crayon' ? 0.28 : 0.7;
+  const geoScale = Math.max(1, (ART_W / ART_H) / CAM_ASPECT) ** geoPow;
   const S = {
     ...S0,
     d: Q.has('d') ? Q.get('d').split(',').map(Number) : S0.d,
@@ -76,7 +82,9 @@
     len: S0.len * geoScale * (Q.has('blade') ? +Q.get('blade') : 1),
     wid: S0.wid * geoScale * (Q.has('width') ? +Q.get('width') : 1),
     bend: S0.bend * geoScale * (Q.has('bend') ? +Q.get('bend') : 1),
-    alpha: +(Q.get('alpha') || S0.alpha),
+    alpha: Q.has('alpha') ? +Q.get('alpha') : S0.alpha,
+    tooth: Q.has('tooth') ? +Q.get('tooth') : S0.tooth,
+    crayons: Q.has('crayons') ? +Q.get('crayons') : S0.crayons,
     spread: +(Q.get('spread') || S0.spread),
   };
 
@@ -313,6 +321,13 @@ void main(){
 
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  // paper colour: the crayon palette's mid tone, slightly deepened, so the
+  // tooth's gaps read as texture rather than white noise
+  const PAPER = Q.has('paper') ? Q.get('paper').split(',').map(Number) : null;
+  function clearToPaper() {
+    const c = PAPER || S.m.map((v) => v * 0.62);
+    gl.clearColor(c[0], c[1], c[2], 1);
+  }
   gl.clearColor(1, 1, 1, 1);
 
   // ---------------------------------------------------------------- layout
@@ -368,7 +383,8 @@ void main(){
   // light from the dappling underneath, so shade passes through the letters
   // as the leaves move.
   const WORD_TEXT = Q.get('text') || 'Welcome';
-  const WORD_FONT = '"Impact", "Haettenschweiler", "Arial Narrow Bold", "Avenir Next", sans-serif';
+  const WORD_FONT = Q.has('font') ? Q.get('font')
+    : '"Chalkboard SE", "Comic Sans MS", "Bradley Hand", cursive';
   let wmask = null;
 
   function buildWord(canvas, W, H) {
@@ -376,7 +392,9 @@ void main(){
     const probe = document.createElement('canvas').getContext('2d');
     probe.font = `900 10px ${WORD_FONT}`;
     const unit = probe.measureText(WORD_TEXT).width / 10;
-    const size = Math.min((W * 0.60) / unit, (H * 0.50) / 0.73);
+    const wCap = Q.has('wordsize') ? +Q.get('wordsize') : 0.60;
+    const hCap = Q.has('wordheight') ? +Q.get('wordheight') : 0.62;
+    const size = Math.min((W * wCap) / unit, (H * hCap) / 0.73);
     const font = `900 ${size}px ${WORD_FONT}`;
     const c = document.createElement('canvas');
     c.width = W; c.height = H;
@@ -408,6 +426,7 @@ void main(){
       return t1 + (t2 - t1) * v;
     };
     const scale = H / 360;
+    const grain = Q.has('wordgrain') ? +Q.get('wordgrain') : 0.16;
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
         const i = (y * W + x) * 4;
@@ -415,7 +434,9 @@ void main(){
         const clump = vn(x / (22 * scale), y / (22 * scale));
         const tooth = vn(x / (1.6 * scale) + 40, y / (1.6 * scale) + 40);
         const n = 0.5 * clump + 0.3 * tooth + 0.2 * hash(x, y);
-        d[i + 3] = n > 0.335 ? 255 : 0;
+        // interior stays opaque; only the very edge is chewed by grain
+        const solid = n > 0.335 - grain * 0.62;
+        d[i + 3] = solid ? 255 : 0;
       }
     }
     cg.putImageData(img, 0, 0);
@@ -439,9 +460,9 @@ void main(){
     g.globalCompositeOperation = 'source-over';
     // let the field's light into the letters
     g.globalCompositeOperation = 'multiply';
-    g.globalAlpha = 0.30;
+    g.globalAlpha = +(Q.get('wordlight') || 0.30);
     g.drawImage(canvas, 0, 0, W, H);
-    g.globalAlpha = 0.70;
+    g.globalAlpha = +(Q.get('wordbody') || 0.70);
     g.globalCompositeOperation = 'screen';
     g.drawImage(wmask, 0, 0);
     g.globalAlpha = 1;
@@ -480,6 +501,7 @@ void main(){
   // Render exactly t seconds of simulation into the canvas; the page drives
   // this from outside (headless capture) rather than by rAF.
   window.renderFrame = function (t, warm) {
+    clearToPaper();
     if (!ready) return false;
     if (!simStarted) {
       // warm-up: the original lets the wind blow for 4 s before the first picture
