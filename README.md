@@ -5,7 +5,7 @@
 </div>
 
 <div align="center">
-  <img src="https://skillicons.dev/icons?i=python,c,cpp,r,html,css,javascript,linux,ubuntu,windows,qt,react,nodejs,npm,clion,pycharm,vscode,visualstudio,markdown,latex,pytorch,opencv,anaconda,scikitlearn,cmake,docker,githubactions,git,github,bash&perline=10&theme=light" alt="skills" />
+  <img src="https://skillicons.dev/icons?i=python,c,cpp,r,html,css,javascript,linux,ubuntu,windows,qt,react,nodejs,npm,clion,pycharm,vscode,visualstudio,markdown,latex,pytorch,opencv,anaconda,scikitlearn,cmake,docker,githubactions,git,github,bash&perline=15&theme=light" alt="skills" />
 </div>
 
 ## 📊 Contribution Stats
