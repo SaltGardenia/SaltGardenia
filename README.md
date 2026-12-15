@@ -1,6 +1,6 @@
 <div align="center">
   <a href="assets/leaf-shadow.html">
-    <img src="assets/welcome-banner.gif" alt="Welcome" width="100%" />
+    <img src="assets/welcome-crayon.gif" alt="Welcome" width="100%" />
   </a>
 </div>
 
