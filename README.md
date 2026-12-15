@@ -5,7 +5,7 @@
 </div>
 
 <p align="left">
-  <strong><font size="5">Hello! I am an undergraduate student at the School of Artificial Intelligence, Hefei University of Technology. My current research focuses on 3DGS and Agents.</font></strong>
+  <strong><font size="5">👋 Hello! I am an undergraduate student at the School of Artificial Intelligence, Hefei University of Technology🎓. My current research focuses on 3DGS 🔍 and Agents 🤖.</font></strong>
 </p>
 
 <div align="center">
