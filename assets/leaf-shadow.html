@@ -1,0 +1,507 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body { margin: 0; padding: 0; background: #fff; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script>
+// Leaf Shadow — a port of koshish.dev/studies/leaf-shadow.
+//
+// The idea: there are no leaves as objects. Up to 170k blades of grass are
+// instanced ribbons, and every blade looks up how much light lands on its
+// spot from a photo of real dappled shade; it then picks its green from that
+// light level. The photo's sampling coordinates drift, so the light itself
+// travels across the field and colour runs through the grass.
+//
+// Each blade is a springy rod fixed at the root, integrated on the GPU with
+// transform feedback: wind drag pushes it over, stiffness pulls it back, and
+// it keeps wobbling after a gust has passed.
+(() => {
+  const Q = new URLSearchParams(location.search);
+  const MODE = Q.get('mode') || 'plate';      // 'plate' = square study, 'banner' = wide with the word
+  const STYLE_NAME = Q.get('style') || 'grass';
+  const STILL = Q.has('still');
+  const TEX_URL = Q.get('tex') || 'shadow-map.jpg';
+
+  const canvas = document.getElementById('c') || document.createElement('canvas');
+  canvas.id = 'c';
+  if (!canvas.parentNode) document.body.appendChild(canvas);
+  // the word sits on a 2D canvas over the grass
+  let WORD_CANVAS = null;
+  if (MODE === 'banner') {
+    WORD_CANVAS = document.createElement('canvas');
+    WORD_CANVAS.id = 'w';
+    WORD_CANVAS.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none';
+    document.body.appendChild(WORD_CANVAS);
+  }
+  const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+  if (!gl) { window.__error = 'no webgl2'; return; }
+
+  const RGBA = gl.getExtension('EXT_color_buffer_float');
+  const lin = gl.getExtension('OES_texture_float_linear');
+
+  // ---------------------------------------------------------------- config
+  const MARGIN = Q.has('margin') ? +Q.get('margin') : 0.055;
+  const MAX_BLADES = 170000;
+  const SEGS = 6;
+  const ART_W = 1152, ART_H = 864;
+  // The art space is a 4:3 plate, but the canvas may be any shape: a wide
+  // banner just shows the middle band of the field, which is how the grass
+  // reads at banner proportions.
+  const CAM_ASPECT = Q.has('aspect') ? +Q.get('aspect') : ART_W / ART_H;
+
+  // d, m, l = shade, half-shade, sun. Same palettes as the original study.
+  const STYLES = {
+    grass: { blades: 170000, len: 0.060, wid: 0.0017, ang: 0.10, spread: 0.55, curve: 0.22, bend: 0.020,
+      alpha: 0.80, soft: 0.6, tooth: 0.25, crayons: 0,
+      d: [0.30, 0.52, 0.38], m: [0.60, 0.80, 0.58], l: [0.93, 0.95, 0.70] },
+    meadow: { blades: 170000, len: 0.060, wid: 0.0017, ang: 0.10, spread: 0.55, curve: 0.22, bend: 0.020,
+      alpha: 0.85, soft: 0.6, tooth: 0.15, crayons: 0,
+      d: [0.03, 0.15, 0.06], m: [0.20, 0.46, 0.16], l: [0.80, 0.85, 0.52] },
+  };
+  const S0 = STYLES[STYLE_NAME] || STYLES.grass;
+  // blades are sized in units of the plate's short side; keep that true for
+  // any camera shape so a wide banner doesn't shrink the grass to fuzz
+  const geoScale = Math.max(1, (ART_W / ART_H) / CAM_ASPECT) ** 0.7;
+  const S = {
+    ...S0,
+    d: Q.has('d') ? Q.get('d').split(',').map(Number) : S0.d,
+    m: Q.has('m') ? Q.get('m').split(',').map(Number) : S0.m,
+    l: Q.has('l') ? Q.get('l').split(',').map(Number) : S0.l,
+    blades: Q.has('blades') ? Math.min(S0.blades, +Q.get('blades')) : S0.blades,
+    len: S0.len * geoScale * (Q.has('blade') ? +Q.get('blade') : 1),
+    wid: S0.wid * geoScale * (Q.has('width') ? +Q.get('width') : 1),
+    bend: S0.bend * geoScale * (Q.has('bend') ? +Q.get('bend') : 1),
+    alpha: +(Q.get('alpha') || S0.alpha),
+    spread: +(Q.get('spread') || S0.spread),
+  };
+
+  // ---------------------------------------------------------------- shaders
+  const WIND = `
+uniform float t;
+uniform vec2 u_center;
+uniform float u_zoom;
+float hash(vec2 p){ p = fract(p*vec2(123.34, 456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+float noise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+}
+vec2 noise2(vec2 p){ return vec2(noise(p), noise(p+vec2(31.7, 11.3))) - 0.5; }
+
+const vec2 WDIR = vec2(0.970, 0.243);   // the way the wind blows
+// Gusts: wide fronts carried downwind at the speed of the wind, calm gaps between them.
+float gust01(vec2 p){
+  float al = dot(p, WDIR), ac = dot(p, vec2(-WDIR.y, WDIR.x));
+  float g1 = noise(vec2(al*1.5 - t*0.32, ac*0.75 + t*0.02));
+  float g2 = noise(vec2(al*3.8 - t*0.95, ac*2.0 - t*0.06) + 17.0);
+  return smoothstep(0.25, 0.85, g1*0.72 + g2*0.28);
+}
+// Wind velocity at p: the gust, a slow rise and fall, some veering, and small eddies riding along.
+vec2 windAt(vec2 p){
+  float lull = 0.80 + 0.20*sin(t*0.15 + 1.3*sin(t*0.05));
+  float sp = (0.15 + 0.50*gust01(p))*lull;
+  float veer = (noise(p*1.1 + vec2(-t*0.16, t*0.04) + 40.0) - 0.5)*0.7;
+  vec2 d = vec2(WDIR.x*cos(veer) - WDIR.y*sin(veer), WDIR.x*sin(veer) + WDIR.y*cos(veer));
+  vec2 eddy = noise2(p*13.0 - WDIR*t*2.6 + vec2(0.0, t*0.3))
+            + 0.6*noise2(p*29.0 - WDIR*t*5.5 - vec2(t*0.5, 0.0));
+  return (d + eddy*0.5)*sp;
+}`;
+
+  // One physics step for every blade: x = tip lean (share of length), v = tip speed.
+  const SIM = `#version 300 es
+precision highp float;
+in vec2 a_root; in vec4 a_r; in vec4 a_state;
+uniform float dt, amp;
+out vec4 o_state;
+${WIND}
+void main(){
+  vec2 x = a_state.xy, v = a_state.zw;
+  // long blades are floppy and slow, short ones stiff and quick
+  float om = 6.2832 * mix(4.4, 2.1, a_r.z) * (0.85 + 0.3*a_r.w);
+  vec2 rel = windAt(a_root)*amp - v*0.03;
+  vec2 acc = 160.0*rel*length(rel)            // wind drag, squared
+           - om*om*x*(1.0 + 1.5*dot(x, x))    // spring, stiffer the further it bends
+           - 0.22*om*v;                       // the blade's own damping
+  v += acc*dt; x += v*dt;
+  // keep the integration sane under big gusts
+  v = clamp(v, -8.0, 8.0); x = clamp(x, -4.0, 4.0);
+  o_state = vec4(x, v);
+}`;
+  const SIM_FRAG = `#version 300 es
+precision highp float; out vec4 o; void main(){ o = vec4(0.0); }`;
+
+  const VERT = `#version 300 es
+precision highp float;
+in vec2 a_sv;      // s: 0..1 along the blade. v: -1 / +1 across
+in vec2 a_root;
+in vec4 a_r;
+in vec4 a_state;
+uniform sampler2D low;
+uniform float amp, aspect, margin, px, u_it;
+uniform float u_len, u_wid, u_ang, u_spread, u_curve, u_bend, u_crayons;
+uniform vec3 u_d, u_m, u_l;
+out vec3 v_col; out vec3 v_svr;
+${WIND}
+float gustAt(vec2 p, float seed){ return 0.7 + 0.3*gust01(p + seed*vec2(0.9, 0.5)); }
+float swayAt(vec2 p, float seed){
+  float ph = noise(p*0.9 + seed*3.0)*4.0;
+  return sin(t*0.8 + ph) + 0.5*sin(t*1.7 + ph*1.7 + seed) + 0.25*sin(t*2.6 + ph*2.3);
+}
+// How far the light pattern at p has travelled. seed = a different layer of leaves.
+vec2 drift(vec2 p, float seed){
+  vec2 sway = vec2(1.0, 0.35) * swayAt(p, seed) * mix(1.25, 0.7, p.x/aspect);
+  vec2 flut = noise2(p*4.0 + vec2(t*0.45, -t*0.35) + seed*7.0)
+            + 0.5*noise2(p*9.0 - vec2(t*0.7, t*0.55) + seed*13.0);
+  return (sway*0.016 + flut*0.024) * gustAt(p, seed) * (0.6 + 0.4*amp) * min(amp*10.0, 1.0);
+}
+
+void main(){
+  vec2 root = a_root;
+  vec2 uv = vec2(root.x/aspect, root.y);
+
+  // light on this blade: two leaf layers sliding past each other
+  vec2 d1 = drift(root, 0.0), d2 = drift(root, 1.0);
+  d1.x /= aspect; d2.x /= aspect;
+  vec3 a = textureLod(low, uv + d1, 0.0).rgb, b = textureLod(low, uv + d2, 0.0).rgb;
+  float open = smoothstep(0.25, 0.75, noise(root*3.0 + vec2(t*0.25, t*0.18)));
+  vec3 shade = mix(min(a, b), max(a, b), mix(0.3, 0.7, open)) * (1.0 + 0.04*amp*sin(t*0.37));
+  float L = smoothstep(0.07, 0.74, dot(shade, vec3(0.3, 0.6, 0.1)));
+
+  // colour: each blade a slightly different green; a blade pressed flat shows more sky
+  vec2 lean = a_state.xy;
+  L = clamp(L + (a_r.x - 0.5)*0.16 + 0.07*min(length(lean), 1.0)*min(u_bend*50.0, 1.0), 0.0, 1.0);
+  if (u_crayons > 0.0) L = clamp((floor(L*u_crayons + (a_r.y - 0.5)*0.5) + 0.5)/u_crayons, 0.0, 1.0);
+  v_col = (L < 0.5 ? mix(u_d, u_m, L*2.0) : mix(u_m, u_l, L*2.0 - 1.0)) * (0.92 + 0.16*a_r.z);
+
+  // shape: a curved ribbon, pointed at both ends, centred on its root
+  float ang = u_ang + (a_r.y - 0.5)*2.0*u_spread + (noise(root*2.3 + 5.0) - 0.5)*0.9;
+  vec2 dir = vec2(sin(ang), -cos(ang)), nrm = vec2(dir.y, -dir.x);
+  float s = a_sv.x, sc = s - 0.5;
+  float len = u_len*(0.55 + 0.9*a_r.z);
+  vec2 pos = root + dir*sc*len + nrm*(a_r.w - 0.5)*2.0*u_curve*len*(sc*sc*4.0);
+  // rod bending: hardly at the root, most at the tip; a bent blade does not lengthen
+  vec2 bent = lean * u_bend*2.4*(0.55 + 0.9*a_r.z) * s*s*(3.0 - s)*0.5;
+  pos += bent - dir*0.6*dot(bent, bent)/len;
+  float w = max(u_wid*(0.6 + 0.8*a_r.x), 1.3/px) * (1.0 - pow(abs(sc*2.0), 2.5));
+  pos += nrm*a_sv.y*w*0.5;
+
+  v_svr = vec3(s, a_sv.y, a_r.w);
+  vec2 c = (pos + margin)/vec2(aspect + 2.0*margin, 1.0 + 2.0*margin);
+  gl_Position = vec4(c.x*2.0 - 1.0, 1.0 - c.y*2.0, 0.0, 1.0);
+}`;
+
+  const FRAG = `#version 300 es
+precision highp float;
+in vec3 v_col; in vec3 v_svr;
+uniform float u_alpha, u_soft, u_tooth;
+out vec4 o;
+float hash(vec2 p){ p = fract(p*vec2(123.34, 456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+float noise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+}
+void main(){
+  float alpha = u_alpha * smoothstep(1.0, 1.0 - u_soft, abs(v_svr.y));
+  // paper tooth: wax and chalk only catch the bumps, dragged into streaks
+  // running along the stroke
+  float bumps = noise(gl_FragCoord.xy*0.42)*0.6 + noise(gl_FragCoord.xy*1.1)*0.4;
+  float streak = noise(vec2(v_svr.y*2.5 + v_svr.z*40.0, v_svr.x*5.0));
+  alpha *= mix(1.0, smoothstep(0.30, 0.58, bumps*0.7 + streak*0.3), u_tooth);
+  o = vec4(v_col, alpha);
+}`;
+
+  // ---------------------------------------------------------------- programs
+  function shader(type, text) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, text);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const ATTR = { a_sv: 0, a_root: 1, a_r: 2, a_state: 3 };
+  function program(vert, frag, feedback) {
+    const p = gl.createProgram();
+    gl.attachShader(p, shader(gl.VERTEX_SHADER, vert));
+    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, frag));
+    for (const n in ATTR) gl.bindAttribLocation(p, ATTR[n], n);
+    if (feedback) gl.transformFeedbackVaryings(p, feedback, gl.SEPARATE_ATTRIBS);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+  const sim = program(SIM, SIM_FRAG, ['o_state']);
+  const prog = program(VERT, FRAG);
+  gl.useProgram(prog);
+  const U = (n) => gl.getUniformLocation(prog, n);
+  const simU = {
+    t: gl.getUniformLocation(sim, 't'),
+    dt: gl.getUniformLocation(sim, 'dt'),
+    amp: gl.getUniformLocation(sim, 'amp'),
+    center: gl.getUniformLocation(sim, 'u_center'),
+    zoom: gl.getUniformLocation(sim, 'u_zoom'),
+  };
+
+  // the spirit of the original: two leaf layers drifting over the frame
+  const aspect = CAM_ASPECT;
+
+  // ---------------------------------------------------------------- geometry
+  const strip = [];
+  for (let i = 0; i <= SEGS; i++) strip.push(i / SEGS, -1, i / SEGS, 1);
+  const stripBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, stripBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(strip), gl.STATIC_DRAW);
+
+  let seed = 20261203;
+  const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const blades = new Float32Array(MAX_BLADES * 6);
+  for (let i = 0; i < MAX_BLADES; i++) {
+    blades.set([rnd() * aspect, rnd(), rnd(), rnd(), rnd(), rnd()], i * 6);
+  }
+  const bladeBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, bladeBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, blades, gl.STATIC_DRAW);
+
+  const stateBuf = [0, 1].map(() => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(MAX_BLADES * 4), gl.DYNAMIC_COPY);
+    return b;
+  });
+  function vao(state, perBlade) {
+    const v = gl.createVertexArray();
+    gl.bindVertexArray(v);
+    const attr = (n, buf, size, stride, off, div) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(ATTR[n]);
+      gl.vertexAttribPointer(ATTR[n], size, gl.FLOAT, false, stride, off);
+      gl.vertexAttribDivisor(ATTR[n], div);
+    };
+    if (perBlade) attr('a_sv', stripBuf, 2, 0, 0, 0);
+    attr('a_root', bladeBuf, 2, 24, 0, perBlade);
+    attr('a_r', bladeBuf, 4, 24, 8, perBlade);
+    attr('a_state', state, 4, 0, 0, perBlade);
+    return v;
+  }
+  const simVao = stateBuf.map((b) => vao(b, 0));
+  const drawVao = stateBuf.map((b) => vao(b, 1));
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+  const DT = 1 / 120;
+  let cur = 0, simT = null;
+  function step(n) {
+    gl.useProgram(sim);
+    gl.enable(gl.RASTERIZER_DISCARD);
+    for (let i = 0; i < n; i++) {
+      gl.uniform1f(simU.t, simT);
+      gl.bindVertexArray(simVao[cur]);
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, stateBuf[1 - cur]);
+      gl.beginTransformFeedback(gl.POINTS);
+      gl.drawArrays(gl.POINTS, 0, MAX_BLADES);
+      gl.endTransformFeedback();
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+      cur = 1 - cur;
+      simT += DT;
+    }
+    gl.disable(gl.RASTERIZER_DISCARD);
+    gl.useProgram(prog);
+  }
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(1, 1, 1, 1);
+
+  // ---------------------------------------------------------------- layout
+  function fit() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = window.__W, cssH = window.__H;
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform1f(U('px'), Math.max(1, canvas.height));
+    if (WORD_CANVAS) sizeWordCanvas(cssW, cssH);
+  }
+
+  // ---------------------------------------------------------------- uniforms
+  function applyStyle() {
+    for (const k of ['len', 'wid', 'ang', 'spread', 'curve', 'bend', 'alpha', 'soft', 'tooth', 'crayons']) {
+      gl.uniform1f(U('u_' + k), S[k]);
+    }
+    for (const k of ['d', 'm', 'l']) gl.uniform3fv(U('u_' + k), S[k]);
+    gl.uniform1f(U('aspect'), aspect);
+    gl.uniform1f(U('margin'), MARGIN);
+  }
+
+  // ---------------------------------------------------------------- texture
+  const im = new Image();
+  let ready = false;
+  im.onload = () => {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.useProgram(prog);
+    gl.uniform1i(U('low'), 0);
+    ready = true;
+  };
+  im.onerror = () => { window.__error = 'texture failed to load: ' + TEX_URL; };
+  im.src = TEX_URL;
+
+  // ---------------------------------------------------------------- clock
+  window.__W = +(Q.get('w') || 1152);
+  window.__H = +(Q.get('h') || 864);
+  addEventListener('resize', fit);
+
+
+  // ---------------------------------------------------------------- word layer
+  // The word is painted onto the grass, not floated over it: it takes its own
+  // light from the dappling underneath, so shade passes through the letters
+  // as the leaves move.
+  const WORD_TEXT = Q.get('text') || 'Welcome';
+  const WORD_FONT = '"Impact", "Haettenschweiler", "Arial Narrow Bold", "Avenir Next", sans-serif';
+  let wmask = null;
+
+  function buildWord(canvas, W, H) {
+    const g = canvas.getContext('2d');
+    const probe = document.createElement('canvas').getContext('2d');
+    probe.font = `900 10px ${WORD_FONT}`;
+    const unit = probe.measureText(WORD_TEXT).width / 10;
+    const size = Math.min((W * 0.60) / unit, (H * 0.50) / 0.73);
+    const font = `900 ${size}px ${WORD_FONT}`;
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const cg = c.getContext('2d');
+    cg.font = font;
+    cg.textBaseline = 'alphabetic';
+    const tw = cg.measureText(WORD_TEXT).width;
+    cg.fillStyle = '#fff';
+    cg.save();
+    cg.translate((W - tw) / 2, H * 0.52 + size * 0.36);
+    cg.rotate(-0.008);
+    cg.fillText(WORD_TEXT, 0, 0);
+    cg.restore();
+
+    // erode with grain so the letters read as chalk, not vector
+    const img = cg.getImageData(0, 0, W, H);
+    const d = img.data;
+    const hash = (x, y) => {
+      let h = (x * 374761393 + y * 668265263) | 0;
+      h = Math.imul(h ^ (h >>> 13), 1274126177);
+      return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+    };
+    const vn = (x, y) => {
+      const xi = Math.floor(x), yi = Math.floor(y);
+      const xf = x - xi, yf = y - yi;
+      const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+      const a = hash(xi, yi), b = hash(xi + 1, yi), c2 = hash(xi, yi + 1), d2 = hash(xi + 1, yi + 1);
+      const t1 = a + (b - a) * u, t2 = c2 + (d2 - c2) * u;
+      return t1 + (t2 - t1) * v;
+    };
+    const scale = H / 360;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        if (!d[i + 3]) continue;
+        const clump = vn(x / (22 * scale), y / (22 * scale));
+        const tooth = vn(x / (1.6 * scale) + 40, y / (1.6 * scale) + 40);
+        const n = 0.5 * clump + 0.3 * tooth + 0.2 * hash(x, y);
+        d[i + 3] = n > 0.335 ? 255 : 0;
+      }
+    }
+    cg.putImageData(img, 0, 0);
+    return c;
+  }
+
+  function drawWordLayer() {
+    if (!WORD_CANVAS) return;
+    const g = WORD_CANVAS.getContext('2d');
+    const W = WORD_CANVAS.width, H = WORD_CANVAS.height;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalCompositeOperation = 'source-over';
+    g.globalAlpha = 1;
+    g.clearRect(0, 0, W, H);
+    // body: paper-white, tinted by the grass beneath so the dappling travels
+    // through the letters
+    g.drawImage(wmask, 0, 0);
+    g.globalCompositeOperation = 'source-in';
+    g.fillStyle = 'rgb(248,250,240)';
+    g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = 'source-over';
+    // let the field's light into the letters
+    g.globalCompositeOperation = 'multiply';
+    g.globalAlpha = 0.30;
+    g.drawImage(canvas, 0, 0, W, H);
+    g.globalAlpha = 0.70;
+    g.globalCompositeOperation = 'screen';
+    g.drawImage(wmask, 0, 0);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  function sizeWordCanvas(cssW, cssH) {
+    WORD_CANVAS.style.width = cssW + 'px';
+    WORD_CANVAS.style.height = cssH + 'px';
+    WORD_CANVAS.width = canvas.width;
+    WORD_CANVAS.height = canvas.height;
+    wmask = buildWord(WORD_CANVAS, canvas.width, canvas.height);
+  }
+
+  // ---------------------------------------------------------------- driving
+  // The page renders nothing by itself. renderFrame(t) renders the picture at
+  // absolute simulation time t; the headless driver calls it once per frame.
+  // Three modes, selected by `mode`:
+  //   plate  – the square study: grass, full stop
+  //   banner – the wide banner: grass with the painted word laid over it
+  let simStarted = false;
+  const BASE_AMP = +(Q.get('wind') || 1.0);
+
+  function draw(t, amp) {
+    gl.useProgram(sim);
+    gl.uniform1f(simU.amp, amp);
+    gl.useProgram(prog);
+    gl.uniform1f(U('amp'), amp);
+    gl.uniform1f(U('t'), t);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindVertexArray(drawVao[cur]);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, (SEGS + 1) * 2, S.blades);
+    drawWordLayer();
+  }
+
+  // Render exactly t seconds of simulation into the canvas; the page drives
+  // this from outside (headless capture) rather than by rAF.
+  window.renderFrame = function (t, warm) {
+    if (!ready) return false;
+    if (!simStarted) {
+      // warm-up: the original lets the wind blow for 4 s before the first picture
+      simT = t - (warm ?? 4);
+      step(Math.round((warm ?? 4) / DT));
+      simStarted = true;
+    } else {
+      const want = Math.round((t - simT) / DT);
+      if (want > 8) simT = t - DT;
+      step(Math.max(0, Math.min(8, want)));
+    }
+    draw(simT, BASE_AMP);
+    return true;
+  };
+
+  window.__ready = () => ready;
+  applyStyle();
+  // canvas sizing (and the word mask, which depends on it) only after every
+  // constant in this module has been initialised
+  fit();
+  if (WORD_CANVAS) sizeWordCanvas(window.__W, window.__H);
+})();
+</script>
+</body>
+</html>
