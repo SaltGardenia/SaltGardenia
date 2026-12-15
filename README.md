@@ -15,9 +15,9 @@
 <div align="center">
   <table>
     <tr>
-      <td><img src="https://github-profile-summary-cards.vercel.app/api/cards/stats?username=SaltGardenia&theme=default" alt="stats" /></td>
-      <td><img src="https://github-profile-summary-cards.vercel.app/api/cards/repos-per-language?username=SaltGardenia&theme=default" alt="repos per language" /></td>
-      <td><img src="https://github-profile-summary-cards.vercel.app/api/cards/most-commit-language?username=SaltGardenia&theme=default" alt="most commit language" /></td>
+      <td><img src="https://github-profile-summary-cards.vercel.app/api/cards/stats?username=SaltGardenia&theme=default" alt="stats" width="272" height="160" /></td>
+      <td><img src="https://github-profile-summary-cards.vercel.app/api/cards/repos-per-language?username=SaltGardenia&theme=default" alt="repos per language" width="272" height="160" /></td>
+      <td><img src="https://github-profile-summary-cards.vercel.app/api/cards/most-commit-language?username=SaltGardenia&theme=default" alt="most commit language" width="272" height="160" /></td>
     </tr>
   </table>
 </div>
